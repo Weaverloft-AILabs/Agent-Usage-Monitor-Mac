@@ -48,6 +48,7 @@ testProjectTagging(h)
 testCostRollup(h)
 testDailyAndProject(h)
 testAggregatorIntegration(h)
+testIncrementalParse(h)
 
 // MARK: - Settings
 testSettings(h)

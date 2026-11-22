@@ -29,7 +29,18 @@ public struct LogAggregator: Sendable {
     /// 2: Fable 분류 추가 (이전 인덱스엔 Fable이 "sonnet"·Sonnet 단가로 저장돼 있음)
     ///    + 모델별 단가(Fable 5.1·Opus 5.5·Sonnet 5)
     static let cacheVersion = 2
-    struct FileEntry: Codable { var mtime: Double; var size: Int; var entries: [Cached]; var version: Int? }
+    struct FileEntry: Codable {
+        var mtime: Double; var size: Int; var entries: [Cached]; var version: Int?
+        // 이어 읽기 상태. 대화 기록은 뒤에 줄만 붙으므로 늘어난 부분만 읽는다
+        // (수백 MB 기록을 60초마다 처음부터 읽으면 CPU 한 코어를 상시 차지 — 2026-11-22 실측).
+        // 없으면(옛 색인) 바뀐 파일은 처음부터 다시 읽고 그때 채운다.
+        var offset: Int? = nil        // 여기까지 읽음 = 마지막 줄바꿈 바로 다음 바이트
+        var inode: UInt64? = nil      // 다른 파일로 바뀌었는지(새로 쓰기·교체)
+        var tailHash: String? = nil   // offset 바로 앞 tailWindow 바이트 지문 — 제자리 수정 확인
+        var stickyLast: String? = nil // ② 마지막 확정 파일 귀속(늘어난 부분의 승계 시작값)
+    }
+    static let tailWindow = 256
+    struct ParseResult { var entries: [UsageEntry]; var offset: Int; var tailHash: String; var stickyLast: String }
     // ⚠ project는 파일 "위치"에서 매번 재도출한다(캐시 저장 X). 폴더를 바꾸면 같은 파일이
     //   다른 projectsDir 기준으로 다르게 태깅되어야 하므로 캐시된 project를 신뢰하면 안 됨.
     struct Cached: Codable {
@@ -89,16 +100,27 @@ public struct LogAggregator: Sendable {
             let named = ProjectPath.name(fromRelative: rel)
             // 로그 속 실제 cwd의 마지막 폴더명 우선(인코딩 폴더명 디코딩보다 정확: php-sub-admin·한글 등).
             let project = Self.cwdName(path: path) ?? (named.isEmpty ? baseName : named)
-            if let cached = oldIndex[path], cached.version == Self.cacheVersion,
-               cached.mtime == mtime, cached.size == size {
+            let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+            let cached = oldIndex[path].flatMap { $0.version == Self.cacheVersion ? $0 : nil }
+            if let cached, cached.mtime == mtime, cached.size == size {
                 newIndex[path] = cached
                 allEntries.append(contentsOf: cached.entries.map { toEntry($0, project: project) })
+            } else if let cached,
+                      let more = parseAppended(path, cached: cached, size: size, inode: inode, project: project) {
+                var next = cached
+                next.mtime = mtime; next.size = size
+                next.entries += more.entries.map { toCached($0) }
+                next.offset = more.offset; next.tailHash = more.tailHash; next.stickyLast = more.stickyLast
+                newIndex[path] = next
+                allEntries.append(contentsOf: cached.entries.map { toEntry($0, project: project) })
+                allEntries.append(contentsOf: more.entries)
             } else {
-                let parsed = parseFile(path, project: project)
+                let r = parseFile(path, project: project, from: 0, seen: [], stickyLast: "")
                 newIndex[path] = FileEntry(mtime: mtime, size: size,
-                                           entries: parsed.map { toCached($0) },
-                                           version: Self.cacheVersion)
-                allEntries.append(contentsOf: parsed)
+                                           entries: r.entries.map { toCached($0) },
+                                           version: Self.cacheVersion, offset: r.offset, inode: inode,
+                                           tailHash: r.tailHash, stickyLast: r.stickyLast)
+                allEntries.append(contentsOf: r.entries)
             }
         }
 
@@ -112,8 +134,14 @@ public struct LogAggregator: Sendable {
     /// ② 파일신호 없는 턴은 세션(파일) 내 직전 확정값 승계, 세션 앞부분은 cwd로 폴백.
     /// 입력은 파일 내 등장 순서. 순수 함수(테스트 대상).
     public static func applySticky(_ entries: [UsageEntry], fallback: String) -> [UsageEntry] {
-        var last = ""
-        return entries.map { entry in
+        applySticky(entries, fallback: fallback, last: "").entries
+    }
+
+    /// 이어 읽기용: 앞부분의 마지막 확정값(last)에서 승계를 시작하고, 끝난 뒤의 확정값을 돌려준다.
+    static func applySticky(_ entries: [UsageEntry], fallback: String,
+                            last start: String) -> (entries: [UsageEntry], last: String) {
+        var last = start
+        let out = entries.map { entry in
             var e = entry
             if e.projectByFiles.isEmpty {
                 e.projectByFiles = last.isEmpty ? fallback : last
@@ -122,6 +150,7 @@ public struct LogAggregator: Sendable {
             }
             return e
         }
+        return (out, last)
     }
 
     /// 세션 로그의 `cwd` → 마지막 폴더명(프로젝트명). cwd는 보통 3~4번째 줄(첫 줄은 summary)이라
@@ -138,19 +167,65 @@ public struct LogAggregator: Sendable {
         return name.isEmpty ? nil : name
     }
 
-    private func parseFile(_ path: String, project: String) -> [UsageEntry] {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    /// 뒤에 줄만 붙었으면 늘어난 부분만 읽는다. 이어 읽을 수 없으면(옛 색인 · 다른 파일 · 짧아짐 ·
+    /// 읽은 위치 바로 앞이 바뀜) nil → 호출측이 처음부터 다시 읽는다.
+    private func parseAppended(_ path: String, cached: FileEntry, size: Int, inode: UInt64?,
+                               project: String) -> ParseResult? {
+        guard let offset = cached.offset, let tail = cached.tailHash,
+              let inode, cached.inode == inode,
+              size >= cached.size, size >= offset,
+              Self.tailHash(path: path, offset: offset) == tail else { return nil }
+        return parseFile(path, project: project, from: offset,
+                         seen: Set(cached.entries.map(\.dedupKey)), stickyLast: cached.stickyLast ?? "")
+    }
+
+    /// start 바이트부터 끝까지 읽는다. 마지막 줄바꿈까지를 offset 으로 남긴다.
+    /// 줄바꿈 없는 끝 조각도 완전한 줄이면 센다 — 다음에 그 조각부터 다시 읽어도 seen(dedup)으로 한 번만 센다.
+    /// 쓰는 중인 반쪽 줄은 JSON 이 깨져 세지 않고, 다 쓰인 뒤 다시 읽힌다.
+    private func parseFile(_ path: String, project: String, from start: Int,
+                           seen initialSeen: Set<String>, stickyLast: String) -> ParseResult {
+        func nothingNew() -> ParseResult {
+            ParseResult(entries: [], offset: start,
+                        tailHash: Self.tailHash(path: path, offset: start) ?? "", stickyLast: stickyLast)
+        }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nothingNew() }
+        defer { try? fh.close() }
+        guard (try? fh.seek(toOffset: UInt64(start))) != nil,
+              let data = try? fh.readToEnd(), !data.isEmpty else { return nothingNew() }
+
+        let doneEnd = data.lastIndex(of: 0x0A).map { $0 + 1 } ?? 0   // data 는 0부터 시작
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var out: [UsageEntry] = []
-        var seen = Set<String>()
-        content.enumerateLines { line, _ in
-            if let e = LogParser.parseLine(line, project: project, home: home),
-               seen.insert(e.dedupKey).inserted {
-                out.append(e)
+        var seen = initialSeen
+        func eat(_ text: String) {
+            text.enumerateLines { line, _ in
+                if let e = LogParser.parseLine(line, project: project, home: home),
+                   seen.insert(e.dedupKey).inserted {
+                    out.append(e)
+                }
             }
         }
+        // v1.21 까지는 String(contentsOfFile:encoding:.utf8) 이라 잘못된 바이트가 하나만 있어도(쓰는 중 끊긴 한글 포함)
+        // 그 파일 전체를 0건으로 셌다. 이제 줄바꿈까지 구간은 대체 문자로 읽고(그 줄만 JSON 실패), 끝 조각은 다음에 다시 읽는다.
+        if doneEnd > 0 { eat(String(decoding: data[..<doneEnd], as: UTF8.self)) }
+        if doneEnd < data.count, let rest = String(data: data[doneEnd...], encoding: .utf8) { eat(rest) }
+
         // 파일(=세션) 단위 순차 sticky. fallback = ① cwd 프로젝트.
-        return Self.applySticky(out, fallback: project)
+        let sticky = Self.applySticky(out, fallback: project, last: stickyLast)
+        let offset = start + doneEnd
+        return ParseResult(entries: sticky.entries, offset: offset,
+                           tailHash: Self.tailHash(path: path, offset: offset) ?? "", stickyLast: sticky.last)
+    }
+
+    /// offset 바로 앞 tailWindow 바이트의 지문. 파일이 offset 보다 짧으면 nil.
+    static func tailHash(path: String, offset: Int) -> String? {
+        let from = max(0, offset - tailWindow)
+        guard offset > from else { return StableHash.fnv1a(bytes: Data()) }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        guard (try? fh.seek(toOffset: UInt64(from))) != nil,
+              let d = try? fh.read(upToCount: offset - from), d.count == offset - from else { return nil }
+        return StableHash.fnv1a(bytes: d)
     }
 
     private func toCached(_ e: UsageEntry) -> Cached {
