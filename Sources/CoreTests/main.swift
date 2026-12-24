@@ -42,6 +42,9 @@ testCredentials(h)
 // MARK: - UsageData
 testUsageData(h)
 
+// MARK: - LimitsFile
+testLimitsFile(h)
+
 // MARK: - LogParser + CostRollup
 testLogParser(h)
 testProjectTagging(h)

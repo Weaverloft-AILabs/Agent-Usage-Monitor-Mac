@@ -116,6 +116,7 @@ final class AppState: ObservableObject {
             let d = try await client.fetch(token: creds.accessToken)
             self.usage = d
             self.lastUpdated = Date()
+            LimitsFile.write(d)   // 다른 프로그램(장비 상황판)이 읽어 갈 비율·풀리는 시각
             self.isStale = false
             self.statusText = ""
             self.backoffUntil = nil
